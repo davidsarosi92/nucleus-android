@@ -1,0 +1,1383 @@
+package io.github.davidsarosi92.nucleus;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.DoubleBuffer;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
+import java.nio.LongBuffer;
+import java.nio.ShortBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+/**
+ * The Java driver for nucleus: the nucleus protocol (ncp, DOCS.md section 10). No dependencies.
+ *
+ * <pre>{@code
+ * try (NucleusClient db = NucleusClient.connect(new Config())) {
+ *     db.query("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)");
+ *     db.query("INSERT INTO t VALUES ($1, $2)", 1, "one");
+ *     for (List<Object> row : db.query("SELECT id, name FROM t").rows()) System.out.println(row);
+ *     try (NucleusClient.Cursor rows = db.cursor("SELECT id FROM t")) { // a large result,
+ *         for (List<Object> row : rows) System.out.println(row);         // as it arrives
+ *     }
+ *     try (NucleusClient.Batches batches = db.batches("SELECT id FROM t")) { // a column at a time
+ *         for (NucleusClient.Batch b : batches) System.out.println(b.column(0).ints().get(0));
+ *     }
+ *     db.load("t", Map.of("id", new int[] {2, 3}, "name", List.of("two", "three")));  // bulk load
+ *     db.copy("COPY t FROM STDIN WITH (FORMAT csv)", Files.newInputStream(Path.of("t.csv")));
+ * }
+ * }</pre>
+ *
+ * <p>Values: boolean → Boolean, smallint → Short, integer → Integer, bigint → Long, real →
+ * Float, double → Double, numeric → BigDecimal, text, char(n) and enums → String, bytea →
+ * byte[], date → LocalDate, time → LocalTime (24:00:00, which it cannot hold, as
+ * LocalTime.MAX), timestamp → LocalDateTime, timestamptz → OffsetDateTime (UTC), interval →
+ * {@link Interval}, inet → {@link Inet}, cidr → {@link Cidr}, uuid → UUID, vector → float[],
+ * sparsevec → {@link SparseVector}, arrays → List, NULL → null; another registered type → {@link Ext} (its name and binary form).
+ * Parameters take the same types (and Byte, InetAddress, Instant, Duration, object arrays and
+ * Collections). One thread at a time per connection.
+ */
+public final class NucleusClient implements AutoCloseable {
+    /**
+     * 2: registered types (uuid, modules' types) arrive in their binary form; 3: smallint,
+     * integer, real, bytea, time, inet and cidr in theirs; 4: the password is proved by
+     * SCRAM-SHA-256, never sent; 5: errors carry a hint; 6: results stream, fetched in batches;
+     * 7: columnar results.
+     */
+    public static final int PROTOCOL_VERSION = 7;
+    /** Rows a cursor asks the server for at a time. */
+    public static final int DEFAULT_FETCH = 1000;
+    /** Rows a columnar batch holds when none is given. */
+    public static final int DEFAULT_BATCH = 65536;
+    private static final int EXT = 11;
+    private static final int ENUM = 20;
+    public static final int DEFAULT_PORT = 20035;
+    /**
+     * Bytes of statements a pipeline sends before it reads their replies: less than the
+     * sockets' buffers hold (DOCS.md section 10, Pipelining).
+     */
+    public static final int PIPELINE_WINDOW = 32 << 10;
+
+    private static final LocalDate EPOCH_DATE = LocalDate.of(2000, 1, 1);
+    private static final LocalDateTime EPOCH = LocalDateTime.of(2000, 1, 1, 0, 0);
+    private static final String[] TYPE_NAMES = {
+        "unknown", "boolean", "bigint", "double precision", "text", "numeric",
+        "date", "timestamp", "timestamptz", "interval", "array", "", "smallint",
+        "integer", "real", "bytea", "time", "character", "inet", "cidr",
+    };
+
+    /** The transaction status after the last query. */
+    public enum Status { IDLE, IN_TRANSACTION, FAILED }
+
+    /** What carries the bytes, closed with the client. */
+    private final Closeable transport;
+    /** The TLS session's socket, or null. */
+    private final javax.net.ssl.SSLSocket tls;
+    private final DataInputStream in;
+    private final OutputStream out;
+    private Status status = Status.IDLE;
+    private String serverVersion = "";
+    private long sessionId;
+    /** The protocol version agreed with the server. */
+    private int version = PROTOCOL_VERSION;
+    /** A cursor the server is still sending. */
+    private Cursor active;
+
+    private NucleusClient(Closeable transport, InputStream in, OutputStream out, javax.net.ssl.SSLSocket tls) {
+        this.transport = transport;
+        this.tls = tls;
+        this.in = new DataInputStream(new BufferedInputStream(in));
+        this.out = new BufferedOutputStream(out);
+    }
+
+    /** Connects and logs in. */
+    public static NucleusClient connect(Config config) {
+        try {
+            Socket s = new Socket();
+            s.connect(new InetSocketAddress(config.host, config.port), config.timeoutMillis);
+            s.setTcpNoDelay(true);
+            if (config.tls) {
+                // The handshake starts at once; the server sees it (DOCS §10).
+                s = Tls.wrap(s, config);
+            }
+            NucleusClient c = new NucleusClient(s, s.getInputStream(), s.getOutputStream(),
+                    s instanceof javax.net.ssl.SSLSocket ssl ? ssl : null);
+            return c.login(config);
+        } catch (IOException e) {
+            throw new NucleusException("cannot connect to " + config.host + ":" + config.port + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Logs in over a transport of the caller's — a database in the process
+     * (the embedded edition's session: nucleus-android), a pipe — whose bytes
+     * {@code in} and {@code out} carry; {@code transport} is closed with the
+     * client (and if the login fails).  {@code config}'s user, database,
+     * password and client name are used; host, port and TLS are not.
+     */
+    public static NucleusClient connect(InputStream in, OutputStream out, Closeable transport, Config config) {
+        NucleusClient c = new NucleusClient(transport, in, out, null);
+        try {
+            return c.login(config);
+        } catch (IOException e) {
+            c.closeTransport();
+            throw new NucleusException("the login failed: " + e.getMessage(), e);
+        } catch (RuntimeException e) {
+            c.closeTransport();
+            throw e;
+        }
+    }
+
+    /** Says hello and logs in: this client, or the server's error thrown (the transport closed). */
+    private NucleusClient login(Config config) throws IOException {
+        NucleusClient c = this;
+        {
+            Writer hello = new Writer().u16(PROTOCOL_VERSION).str(config.user).str(config.database)
+                    .str("").str(config.clientName);
+            c.send('H', hello.bytes());
+            Scram scram = null;
+            for (;;) {
+                Message m = c.read();
+                Reader r = new Reader(m.body);
+                switch (m.kind) {
+                    case 'A' -> {
+                        String msg = r.str();
+                        String reply;
+                        if (scram == null && config.token != null) {
+                            // OAUTHBEARER's initial response (RFC 7628).
+                            if (!Arrays.asList(msg.split(" ")).contains("OAUTHBEARER")) {
+                                throw new NucleusException("the server does not take bearer tokens", (String) null);
+                            }
+                            c.send('a', new Writer().str("n,,\u0001auth=Bearer " + config.token + "\u0001\u0001").bytes());
+                            continue;
+                        }
+                        List<String> mechanisms = Arrays.asList(msg.split(" "));
+                        if (scram == null && mechanisms.contains("PLAIN") && !mechanisms.contains("SCRAM-SHA-256")) {
+                            // A directory checks this role's password: the password itself (RFC 4616),
+                            // never without TLS.
+                            if (c.tls == null) {
+                                throw new NucleusException("the server asks for the password itself, which needs TLS",
+                                        (String) null);
+                            }
+                            String pw = config.password == null ? "" : config.password;
+                            c.send('a', new Writer().str("\u0000" + config.user + "\u0000" + pw).bytes());
+                            continue;
+                        }
+                        if (scram == null) {
+                            List<String> offered = Arrays.asList(msg.split(" "));
+                            if (!offered.contains("SCRAM-SHA-256")) {
+                                throw new NucleusException("unsupported authentication " + msg, (String) null);
+                            }
+                            byte[] binding = null;
+                            if (c.tls != null) {
+                                binding = Scram.serverEndPoint(c.tls.getSession().getPeerCertificates()[0]);
+                            }
+                            scram = new Scram(config.password == null ? "" : config.password, binding,
+                                    offered.contains("SCRAM-SHA-256-PLUS"));
+                            reply = scram.first();
+                        } else if (msg.startsWith("v=")) {
+                            scram.verify(msg);
+                            reply = null;
+                        } else {
+                            reply = scram.respond(msg);
+                        }
+                        if (reply != null) c.send('a', new Writer().str(reply).bytes());
+                    }
+                    case 'W' -> {
+                        c.version = r.u16();
+                        c.serverVersion = r.str();
+                        c.sessionId = r.u32();
+                    }
+                    case 'R' -> {
+                        c.setStatus(m.body);
+                        return c;
+                    }
+                    case 'E' -> {
+                        NucleusException e = r.serverError();
+                        c.closeTransport();
+                        throw e;
+                    }
+                    default -> throw new NucleusException("unexpected message " + m.kind, (String) null);
+                }
+            }
+        }
+    }
+
+    /** All of {@code b} (ByteArrayOutputStream.writeBytes is Java 11's, in Android's from 33). */
+    private static void putAll(ByteArrayOutputStream out, byte[] b) {
+        out.write(b, 0, b.length);
+    }
+
+    private void closeTransport() {
+        try {
+            transport.close();
+        } catch (IOException ignored) {
+            // closed
+        }
+    }
+
+    /** Connects with the defaults. */
+    public static NucleusClient connect() {
+        return connect(new Config());
+    }
+
+    /** Runs {@code sql}; the result of each statement. A failing statement throws its error. */
+    public List<Result> queryAll(String sql, Object... params) {
+        try {
+            sendQuery(sql, params, 0, 0);
+            List<Result> results = new ArrayList<>();
+            NucleusException error = replies(results);
+            if (error != null) throw error;
+            return results;
+        } catch (IOException e) {
+            throw new NucleusException("connection lost: " + e.getMessage(), e);
+        }
+    }
+
+    /** A statement of a pipeline: its SQL and parameters. */
+    public record Statement(String sql, Object... params) {}
+
+    /** What one statement of a pipeline gave: its result, or (result null) its error. */
+    public record Reply(Result result, NucleusException error) {
+        /** Whether it went through. */
+        public boolean ok() { return error == null; }
+    }
+
+    /**
+     * Runs {@code statements} sent without waiting for the replies before (pipelined): a round
+     * trip for many. In each one's place its {@link Reply}: its result (a text of several
+     * statements: the last one's), or its error, not thrown. Each runs as if sent alone: one
+     * that fails does not stop the rest (inside a transaction block the rest fail as the block
+     * has). No COPY FROM STDIN. They go out {@link #PIPELINE_WINDOW} bytes at a time, the
+     * replies read before more is sent, so neither side waits on the other's writes.
+     */
+    public List<Reply> pipeline(List<Statement> statements) {
+        try {
+            if (active != null) active.close();
+            List<Reply> answers = new ArrayList<>(statements.size());
+            int at = 0;
+            while (at < statements.size()) {
+                int end = at;
+                int size = 0;
+                List<byte[]> window = new ArrayList<>();
+                while (end < statements.size()) {
+                    Statement st = statements.get(end);
+                    byte[] body = queryBody(st.sql(), st.params() == null ? new Object[0] : st.params(), 0, 0);
+                    if (end > at && size + 5 + body.length > PIPELINE_WINDOW) break;
+                    window.add(body);
+                    size += 5 + body.length;
+                    end++;
+                }
+                for (byte[] body : window) write('Q', body);
+                out.flush();
+                for (; at < end; at++) {
+                    List<Result> results = new ArrayList<>();
+                    NucleusException error = replies(results);
+                    answers.add(error != null ? new Reply(null, error)
+                            : new Reply(results.isEmpty() ? new Result(List.of(), List.of(), "", 0)
+                                    : results.get(results.size() - 1), null));
+                }
+            }
+            return answers;
+        } catch (IOException e) {
+            throw new NucleusException("connection lost: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Runs {@code sql} once for each of {@code rows} (its parameters), pipelined, all or none:
+     * outside a transaction block in one of their own (one commit for all), inside one in it.
+     * The rows affected or returned, all told; throws the first failure — nothing it ran
+     * outside a block stays (a block it ran in has failed).
+     */
+    public long executeMany(String sql, List<Object[]> rows) {
+        if (rows.isEmpty()) return 0;
+        boolean own = status == Status.IDLE;
+        List<Statement> statements = new ArrayList<>(rows.size() + 2);
+        if (own) statements.add(new Statement("BEGIN"));
+        for (Object[] r : rows) statements.add(new Statement(sql, r));
+        if (own) statements.add(new Statement("COMMIT"));
+        long count = 0;
+        for (Reply r : pipeline(statements)) {
+            if (!r.ok()) throw r.error();
+            count += r.result().count();
+        }
+        return count;
+    }
+
+    /** The replies to one Q, up to its R, into {@code results}; the error that ended them, or null. */
+    private NucleusException replies(List<Result> results) throws IOException {
+        {
+            NucleusException error = null;
+            List<Column> columns = null;
+            List<List<Object>> rows = new ArrayList<>();
+            for (;;) {
+                Message m = read();
+                Reader r = new Reader(m.body);
+                switch (m.kind) {
+                    case 'C' -> {
+                        columns = r.columns();
+                        rows = new ArrayList<>();
+                    }
+                    case 'D' -> {
+                        List<Object> row = new ArrayList<>(columns == null ? 0 : columns.size());
+                        for (int i = 0; columns != null && i < columns.size(); i++) row.add(r.value());
+                        rows.add(row);
+                    }
+                    case 'K' -> {
+                        String command = r.str();
+                        long count = r.i64();
+                        results.add(new Result(columns == null ? List.of() : columns,
+                                columns == null ? List.of() : rows, command, count));
+                        columns = null;
+                        rows = new ArrayList<>();
+                    }
+                    case 'E' -> error = r.serverError();
+                    // A COPY wants data this call has none of.
+                    case 'I' -> refuseCopy();
+                    case 'R' -> {
+                        setStatus(m.body);
+                        return error;
+                    }
+                    default -> throw new NucleusException("unexpected message " + m.kind, (String) null);
+                }
+            }
+        }
+    }
+
+    /** Sends Q: rows {@code fetch} at a time (0: all at once; from version 6). */
+    private void sendQuery(String sql, Object[] params, int format, int fetch) throws IOException {
+        // A cursor left unfinished is closed first: one result at a time.
+        if (active != null) active.close();
+        send('Q', queryBody(sql, params, format, fetch));
+    }
+
+    /** The body of a Q. */
+    private byte[] queryBody(String sql, Object[] params, int format, int fetch) {
+        Writer w = new Writer().str(sql).u8(format);
+        if (version >= 6) w.i32(fetch);
+        w.u16(params.length);
+        for (Object p : params) w.value(p);
+        return w.bytes();
+    }
+
+    /** {@link #cursor(int, String, Object...)} with {@link #DEFAULT_FETCH}. */
+    public Cursor cursor(String sql, Object... params) {
+        return cursor(DEFAULT_FETCH, sql, params);
+    }
+
+    /**
+     * Runs one statement and returns a {@link Cursor} over its rows, read as they arrive: the
+     * server sends {@code fetch} rows, then waits until they are read, so a result of any size
+     * takes a batch of memory. Closing it early (or running another statement) stops the
+     * statement. An error before the first row throws here; after rows, from the iteration.
+     */
+    public Cursor cursor(int fetch, String sql, Object... params) {
+        return open(new Cursor(version >= 6 ? (fetch > 0 ? fetch : DEFAULT_FETCH) : 0, 0), sql, params);
+    }
+
+    /** {@link #batches(int, String, Object...)} with {@link #DEFAULT_BATCH}. */
+    public Batches batches(String sql, Object... params) {
+        return batches(DEFAULT_BATCH, sql, params);
+    }
+
+    /**
+     * Runs one statement and returns its result as {@link Batches}: {@link Batch} after {@link
+     * Batch} of {@code rows} rows, each column a buffer read in place ({@link ColumnBatch#ints()},
+     * {@link ColumnBatch#doubles()}, …) without an object per value (protocol version 7). As
+     * {@link #cursor} otherwise.
+     */
+    public Batches batches(int rows, String sql, Object... params) {
+        if (version < 7) throw new NucleusException("columnar results need protocol version 7", (String) null);
+        return new Batches(open(new Cursor(rows > 0 ? rows : DEFAULT_BATCH, 2), sql, params));
+    }
+
+    private Cursor open(Cursor c, String sql, Object[] params) {
+        try {
+            sendQuery(sql, params, c.format, c.fetch);
+            for (;;) {
+                Message m = read();
+                Reader r = new Reader(m.body);
+                switch (m.kind) {
+                    case 'C' -> {
+                        c.columns = r.columns();
+                        active = c;
+                        return c;
+                    }
+                    case 'K' -> {
+                        c.command = r.str();
+                        c.count = r.i64();
+                    }
+                    case 'E' -> c.error = r.serverError();
+                    case 'I' -> refuseCopy();
+                    case 'R' -> {
+                        setStatus(m.body);
+                        c.ready = true;
+                        if (c.error != null) throw c.error;
+                        return c;
+                    }
+                    default -> throw new NucleusException("unexpected message " + m.kind, (String) null);
+                }
+            }
+        } catch (IOException e) {
+            throw new NucleusException("connection lost: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * One statement's rows as they arrive ({@link #cursor}): iterate it; {@link #columns()}, and
+     * once every row is read {@link #command()} and {@link #count()}. Closing it early stops the
+     * statement.
+     */
+    public final class Cursor implements Iterator<List<Object>>, Iterable<List<Object>>, AutoCloseable {
+        private final int fetch;
+        private final int format;
+        private List<Column> columns = List.of();
+        private String command;
+        private long count = -1;
+        private NucleusException error;
+        /** The server has said Ready: nothing more comes. */
+        private boolean ready;
+        private List<Object> ahead;
+
+        private Cursor(int fetch, int format) {
+            this.fetch = fetch;
+            this.format = format;
+        }
+
+        /** The result's columns (empty for a statement without rows). */
+        public List<Column> columns() { return columns; }
+
+        /** {@code SELECT}, …, once the statement has ended (else null). */
+        public String command() { return command; }
+
+        /** The rows sent, once the statement has ended (else -1). */
+        public long count() { return count; }
+
+        @Override
+        public Iterator<List<Object>> iterator() { return this; }
+
+        @Override
+        public boolean hasNext() {
+            if (ahead == null) ahead = readRow();
+            return ahead != null;
+        }
+
+        @Override
+        public List<Object> next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            List<Object> row = ahead;
+            ahead = null;
+            return row;
+        }
+
+        private List<Object> readRow() {
+            byte[] body = readBody('D');
+            if (body == null) return null;
+            Reader r = new Reader(body);
+            List<Object> row = new ArrayList<>(columns.size());
+            for (int i = 0; i < columns.size(); i++) row.add(r.value());
+            return row;
+        }
+
+        /** The body of the next {@code data} message (D a row, B a batch); null after the last. */
+        private byte[] readBody(char data) {
+            try {
+                while (!ready) {
+                    Message m = read();
+                    if (m.kind == data) return m.body;
+                    Reader r = new Reader(m.body);
+                    switch (m.kind) {
+                        // The batch is read: the next.
+                        case 'S' -> send('F', new Writer().i32(fetch).bytes());
+                        case 'K' -> {
+                            command = r.str();
+                            count = r.i64();
+                        }
+                        case 'E' -> error = r.serverError();
+                        case 'I' -> refuseCopy();
+                        case 'R' -> {
+                            end(m.body);
+                            if (error != null) {
+                                NucleusException e = error;
+                                error = null;
+                                throw e;
+                            }
+                        }
+                        case 'C' -> {
+                            ready = true;
+                            throw new NucleusException("a cursor runs one statement; this query holds several", (String) null);
+                        }
+                        default -> {
+                            ready = true;
+                            throw new NucleusException("unexpected message " + m.kind, (String) null);
+                        }
+                    }
+                }
+                return null;
+            } catch (IOException e) {
+                ready = true;
+                throw new NucleusException("connection lost: " + e.getMessage(), e);
+            }
+        }
+
+        private void end(byte[] body) {
+            setStatus(body);
+            ready = true;
+            if (active == this) active = null;
+        }
+
+        /** Stops reading: the server is told to send no more, and what it already sent is skipped. */
+        @Override
+        public void close() {
+            ahead = null;
+            try {
+                while (!ready) {
+                    Message m = read();
+                    Reader r = new Reader(m.body);
+                    switch (m.kind) {
+                        case 'S' -> send('c', new byte[0]);
+                        case 'K' -> {
+                            command = r.str();
+                            count = r.i64();
+                        }
+                        case 'R' -> end(m.body);
+                        default -> { }
+                    }
+                }
+            } catch (IOException e) {
+                ready = true;
+                throw new NucleusException("connection lost: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    /**
+     * One statement's result as it arrives, {@link Batch} by {@link Batch} ({@link #batches}):
+     * iterate it; closing it early stops the statement.
+     */
+    public final class Batches implements Iterator<Batch>, Iterable<Batch>, AutoCloseable {
+        private final Cursor cursor;
+        private Batch ahead;
+
+        private Batches(Cursor cursor) {
+            this.cursor = cursor;
+        }
+
+        /** The result's columns. */
+        public List<Column> columns() { return cursor.columns(); }
+
+        /** {@code SELECT}, …, once the statement has ended (else null). */
+        public String command() { return cursor.command(); }
+
+        /** The rows sent, once the statement has ended (else -1). */
+        public long count() { return cursor.count(); }
+
+        @Override
+        public Iterator<Batch> iterator() { return this; }
+
+        @Override
+        public boolean hasNext() {
+            if (ahead == null) {
+                byte[] body = cursor.readBody('B');
+                if (body != null) ahead = new Batch(cursor.columns(), body);
+            }
+            return ahead != null;
+        }
+
+        @Override
+        public Batch next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            Batch b = ahead;
+            ahead = null;
+            return b;
+        }
+
+        @Override
+        public void close() {
+            ahead = null;
+            cursor.close();
+        }
+    }
+
+    /** Fixed widths by type tag (DOCS.md section 10, columnar results); 0: a variable width. */
+    private static int width(Column c) {
+        if (c.tag() == EXT) return "uuid".equals(c.type()) ? 16 : 0;
+        return switch (c.tag()) {
+            case 1 -> 1;
+            case 12 -> 2;
+            case 13, 14, 6 -> 4;
+            case 2, 3, 7, 8, 16 -> 8;
+            case 9 -> 16;
+            case 5 -> 17;
+            default -> 0;
+        };
+    }
+
+    private static int align(int at) {
+        return (at + 7) & ~7;
+    }
+
+    /**
+     * Rows of a result, a buffer per column ({@link #batches}): {@link #rows()}, {@link
+     * #column(int)}, {@link #toRows()}.
+     */
+    public static final class Batch {
+        private final List<Column> columns;
+        private final int rows;
+        private final List<ColumnBatch> cols = new ArrayList<>();
+
+        private Batch(List<Column> columns, byte[] body) {
+            this.columns = columns;
+            ByteBuffer b = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN);
+            int n = b.getInt(0);
+            this.rows = n;
+            int at = 4;
+            for (Column c : columns) {
+                boolean nulls = body[at++] != 0;
+                int valid = -1;
+                if (nulls) {
+                    at = align(at);
+                    valid = at;
+                    at += (n + 7) / 8;
+                }
+                at = align(at);
+                int w = width(c);
+                int offsets = -1;
+                int data;
+                int length;
+                if (w > 0) {
+                    data = at;
+                    length = n * w;
+                } else {
+                    offsets = at;
+                    at = align(at + (n + 1) * 4);
+                    data = at;
+                    length = b.getInt(offsets + 4 * n);
+                }
+                at = align(data + length);
+                if (at > body.length || length < 0) throw new NucleusException("malformed batch", (String) null);
+                cols.add(new ColumnBatch(c, n, b, valid, offsets, data, length));
+            }
+        }
+
+        /** The rows it holds. */
+        public int rows() { return rows; }
+
+        /** The result's columns. */
+        public List<Column> columns() { return columns; }
+
+        /** Column {@code i}. */
+        public ColumnBatch column(int i) { return cols.get(i); }
+
+        /** The column named {@code name}. */
+        public ColumnBatch column(String name) {
+            for (int i = 0; i < columns.size(); i++) if (columns.get(i).name().equals(name)) return cols.get(i);
+            throw new NoSuchElementException("no column " + name);
+        }
+
+        /** The rows (an object per value). */
+        public List<List<Object>> toRows() {
+            List<List<Object>> out = new ArrayList<>(rows);
+            for (int r = 0; r < rows; r++) {
+                List<Object> row = new ArrayList<>(cols.size());
+                for (ColumnBatch c : cols) row.add(c.get(r));
+                out.add(row);
+            }
+            return out;
+        }
+    }
+
+    /**
+     * One column of a {@link Batch}: its values as a buffer read in place — {@link #shorts()},
+     * {@link #ints()} (integer; date as days since 2000-01-01), {@link #longs()} (bigint;
+     * timestamps as µs since 2000-01-01, time as µs since midnight), {@link #floats()}, {@link
+     * #doubles()}, {@link #bytes()} (booleans a byte each, 16- and 17-byte types, a variable
+     * width's bytes with {@link #offset(int)}) — or {@link #get(int)} one value as a cursor has it.
+     */
+    public static final class ColumnBatch {
+        private final Column column;
+        private final int rows;
+        private final ByteBuffer body;
+        private final int valid;
+        private final int offsets;
+        private final int data;
+        private final int length;
+
+        private ColumnBatch(Column column, int rows, ByteBuffer body, int valid, int offsets, int data, int length) {
+            this.column = column;
+            this.rows = rows;
+            this.body = body;
+            this.valid = valid;
+            this.offsets = offsets;
+            this.data = data;
+            this.length = length;
+        }
+
+        public Column column() { return column; }
+        public int rows() { return rows; }
+
+        /** Whether the column has NULLs in this batch. */
+        public boolean hasNulls() { return valid >= 0; }
+
+        public boolean isNull(int i) {
+            return valid >= 0 && (body.get(valid + i / 8) >> (i % 8) & 1) == 0;
+        }
+
+        /** The data, read in place (little-endian). */
+        public ByteBuffer bytes() {
+            // Buffer's setters, not ByteBuffer's (Java 9+, not in Android's).
+            ByteBuffer b = body.duplicate();
+            b.position(data);
+            b.limit(data + length);
+            return b.slice().order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        public ShortBuffer shorts() { return bytes().asShortBuffer(); }
+        public IntBuffer ints() { return bytes().asIntBuffer(); }
+        public LongBuffer longs() { return bytes().asLongBuffer(); }
+        public FloatBuffer floats() { return bytes().asFloatBuffer(); }
+        public DoubleBuffer doubles() { return bytes().asDoubleBuffer(); }
+
+        /** A variable width's offset {@code i} into {@link #bytes()} (rows + 1 of them). */
+        public int offset(int i) {
+            return body.getInt(offsets + 4 * i);
+        }
+
+        /** The value at row {@code i}, as a cursor gives it. */
+        public Object get(int i) {
+            if (isNull(i)) return null;
+            int w = width(column);
+            int start = w > 0 ? data + i * w : data + offset(i);
+            int n = w > 0 ? w : offset(i + 1) - offset(i);
+            byte[] slot = new byte[n];
+            ByteBuffer at = body.duplicate();
+            at.position(start);
+            at.get(slot);
+            int tag = column.tag();
+            Writer t = new Writer();
+            if (w > 0 && tag != EXT) {
+                t.u8(tag).raw(ByteBuffer.wrap(slot));
+            } else if (tag == EXT) {
+                t.u8(EXT).str(column.type()).i32(n).raw(ByteBuffer.wrap(slot));
+            } else if (tag == 15) {
+                return slot;
+            } else if (tag == 18 || tag == 19) {
+                t.u8(tag).raw(ByteBuffer.wrap(slot));
+            } else if (tag == 10) {
+                t.raw(ByteBuffer.wrap(slot));
+            } else {
+                return new String(slot, StandardCharsets.UTF_8);
+            }
+            return new Reader(t.bytes()).value();
+        }
+
+        /** Every value (an object each). */
+        public List<Object> toList() {
+            List<Object> out = new ArrayList<>(rows);
+            for (int i = 0; i < rows; i++) out.add(get(i));
+            return out;
+        }
+    }
+
+    private void refuseCopy() throws IOException {
+        send('f', new Writer().str("this call sends no data: use copy or load for COPY FROM STDIN").bytes());
+    }
+
+    /**
+     * Runs {@code COPY … FROM STDIN} ({@code sql}) with what {@code data} reads, in the text or CSV
+     * format the statement names; the rows stored. One statement: a bad row stores nothing (its
+     * error names the line).
+     */
+    public long copy(String sql, InputStream data) {
+        return copyWith(sql, columns -> {
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = data.read(buf)) > 0; ) send('d', Arrays.copyOf(buf, n));
+        });
+    }
+
+    /** {@link #copy(String, InputStream)} with text. */
+    public long copy(String sql, String data) {
+        return copy(sql, new ByteArrayInputStream(data.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** {@link #load(String, List, List)} filling every column, in order. */
+    public long load(String table, List<? extends List<?>> rows) {
+        return load(table, rows, null);
+    }
+
+    /**
+     * Loads {@code rows} into {@code table} in one statement ({@code COPY … FROM STDIN} as columnar
+     * batches), filling {@code columns} (null: every column, in order); the rows stored. A bad row
+     * stores nothing.
+     */
+    public long load(String table, List<? extends List<?>> rows, List<String> columns) {
+        int width = rows.isEmpty() ? 0 : rows.get(0).size();
+        List<Object> cols = new ArrayList<>();
+        for (int c = 0; c < width; c++) {
+            List<Object> col = new ArrayList<>(rows.size());
+            for (List<?> r : rows) {
+                if (r.size() != width) throw new NucleusException("the rows are of different lengths", (String) null);
+                col.add(r.get(c));
+            }
+            cols.add(col);
+        }
+        return loadColumns(table, columns, cols, rows.size());
+    }
+
+    /**
+     * Loads columns by name into {@code table} in one statement: each a {@code List}, an object
+     * array, or a primitive array ({@code int[]}, {@code long[]}, {@code double[]}, {@code float[]},
+     * {@code short[]}, {@code boolean[]} — sent as they are when they match the column's width);
+     * null for NULL. The rows stored; a bad row stores nothing.
+     */
+    public long load(String table, Map<String, ?> columns) {
+        List<String> names = new ArrayList<>(columns.keySet());
+        List<Object> cols = new ArrayList<>(columns.values());
+        int rows = cols.isEmpty() ? 0 : length(cols.get(0));
+        for (Object c : cols) {
+            if (length(c) != rows) throw new NucleusException("the columns are of different lengths", (String) null);
+        }
+        return loadColumns(table, names, cols, rows);
+    }
+
+    private long loadColumns(String table, List<String> names, List<Object> cols, int rows) {
+        String target = names == null ? "" : " (" + String.join(", ", names.stream().map(n -> ident(n, false)).collect(Collectors.toList())) + ")";
+        return copyWith("COPY " + ident(table, true) + target + " FROM STDIN", announced -> {
+            if (announced.size() != cols.size()) {
+                throw new NucleusException(cols.size() + " columns of data for " + announced.size() + " columns", (String) null);
+            }
+            for (int start = 0; start < rows; start += DEFAULT_BATCH) {
+                send('B', encodeBatch(announced, cols, start, Math.min(rows, start + DEFAULT_BATCH)));
+            }
+        });
+    }
+
+    private interface Sender {
+        void send(List<Column> columns) throws IOException;
+    }
+
+    /** Sends a COPY, then its data, then e (or f when sending failed); the rows stored. */
+    private long copyWith(String sql, Sender sender) {
+        if (version < 7) throw new NucleusException("COPY FROM STDIN needs protocol version 7", (String) null);
+        try {
+            sendQuery(sql, new Object[0], 0, 0);
+            Message first = read();
+            RuntimeException failure = null;
+            if (first.kind == 'I') {
+                List<Column> columns = new Reader(first.body).columns();
+                first = null;
+                try {
+                    sender.send(columns);
+                    send('e', new byte[0]);
+                } catch (IOException | RuntimeException e) {
+                    failure = e instanceof RuntimeException re ? re
+                            : new NucleusException("could not read the data: " + e.getMessage(), e);
+                    send('f', new Writer().str("the client could not send its data: " + e.getMessage()).bytes());
+                }
+            }
+            long count = 0;
+            NucleusException error = null;
+            for (;;) {
+                Message m = first != null ? first : read();
+                first = null;
+                Reader r = new Reader(m.body);
+                switch (m.kind) {
+                    case 'K' -> {
+                        r.str();
+                        count = r.i64();
+                    }
+                    case 'E' -> error = r.serverError();
+                    case 'C', 'D' -> { }
+                    case 'R' -> {
+                        setStatus(m.body);
+                        // The client's own failure, before the server's answer to it.
+                        if (failure != null) throw failure;
+                        if (error != null) throw error;
+                        return count;
+                    }
+                    default -> throw new NucleusException("unexpected message " + m.kind, (String) null);
+                }
+            }
+        } catch (IOException e) {
+            throw new NucleusException("connection lost: " + e.getMessage(), e);
+        }
+    }
+
+    /** A name as SQL takes it: quoted unless a plain lower-case identifier. */
+    private static String ident(String name, boolean dotted) {
+        if (dotted && name.contains(".") && !name.contains("\"")) {
+            return String.join(".", Arrays.stream(name.split("\\.")).map(p -> ident(p, false)).collect(Collectors.toList()));
+        }
+        return name.matches("[a-z_][a-z0-9_]*") ? name : "\"" + name.replace("\"", "\"\"") + "\"";
+    }
+
+    private static int length(Object col) {
+        if (col instanceof List<?> l) return l.size();
+        if (col != null && col.getClass().isArray()) return java.lang.reflect.Array.getLength(col);
+        throw new NucleusException("a column must be a List or an array", (String) null);
+    }
+
+    private static Object at(Object col, int i) {
+        return col instanceof List<?> l ? l.get(i) : java.lang.reflect.Array.get(col, i);
+    }
+
+    private static NucleusException cannotSend(Column c, Object v) {
+        return new NucleusException(v + " cannot be sent as column \"" + c.name() + "\" (" + c.type() + ")", "22P02");
+    }
+
+    /** A value as the Java type column {@code c} is sent as. */
+    private static Object fit(Column c, Object v) {
+        int tag = c.tag();
+        try {
+            return switch (tag) {
+                case 1 -> (Boolean) v;
+                case 12 -> {
+                    long n = whole(c, v);
+                    if (n < Short.MIN_VALUE || n > Short.MAX_VALUE) throw outOfRange(c);
+                    yield (short) n;
+                }
+                case 13 -> {
+                    long n = whole(c, v);
+                    if (n < Integer.MIN_VALUE || n > Integer.MAX_VALUE) throw outOfRange(c);
+                    yield (int) n;
+                }
+                case 2 -> whole(c, v);
+                case 14 -> ((Number) v).floatValue();
+                case 3 -> ((Number) v).doubleValue();
+                case 5 -> v instanceof BigDecimal d ? d
+                        : v instanceof Double || v instanceof Float ? new BigDecimal(v.toString())
+                        : v instanceof Number n ? BigDecimal.valueOf(n.longValue()) : new BigDecimal(v.toString());
+                case 6 -> (LocalDate) v;
+                case 7 -> v instanceof OffsetDateTime o ? o.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime()
+                        : v instanceof Instant i ? LocalDateTime.ofInstant(i, ZoneOffset.UTC) : (LocalDateTime) v;
+                case 8 -> v instanceof LocalDateTime l ? l.atOffset(ZoneOffset.UTC)
+                        : v instanceof Instant i ? i.atOffset(ZoneOffset.UTC) : (OffsetDateTime) v;
+                case 16 -> (LocalTime) v;
+                case 9 -> v instanceof Duration d ? d : (Interval) v;
+                default -> v instanceof UUID ? v : UUID.fromString(v.toString());
+            };
+        } catch (ClassCastException | IllegalArgumentException e) {
+            throw cannotSend(c, v);
+        }
+    }
+
+    private static long whole(Column c, Object v) {
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) return ((Number) v).longValue();
+        if (v instanceof Number n && n.doubleValue() == Math.rint(n.doubleValue())) return n.longValue();
+        throw cannotSend(c, v);
+    }
+
+    private static NucleusException outOfRange(Column c) {
+        return new NucleusException("a value of column \"" + c.name() + "\" is out of range for " + c.type(), "22003");
+    }
+
+    /** A B batch of rows start..end of cols (DOCS.md section 10). */
+    private static byte[] encodeBatch(List<Column> columns, List<Object> cols, int start, int end) {
+        int n = end - start;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Runnable pad = () -> {
+            while (out.size() % 8 != 0) out.write(0);
+        };
+        putAll(out, ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(n).array());
+        for (int ci = 0; ci < columns.size(); ci++) {
+            Column c = columns.get(ci);
+            Object col = cols.get(ci);
+            boolean primitive = col.getClass().isArray() && col.getClass().getComponentType().isPrimitive();
+            boolean nulls = false;
+            if (!primitive) for (int i = start; i < end && !nulls; i++) nulls = at(col, i) == null;
+            out.write(nulls ? 1 : 0);
+            if (nulls) {
+                pad.run();
+                byte[] bits = new byte[(n + 7) / 8];
+                for (int i = 0; i < n; i++) if (at(col, start + i) != null) bits[i / 8] |= (byte) (1 << (i % 8));
+                putAll(out, bits);
+            }
+            pad.run();
+            int w = width(c);
+            if (w > 0) {
+                ByteBuffer bb = ByteBuffer.allocate(n * w).order(ByteOrder.LITTLE_ENDIAN);
+                int tag = c.tag();
+                // A primitive array of the column's own width goes as it is.
+                if (tag == 13 && col instanceof int[] a) bb.asIntBuffer().put(a, start, n);
+                else if (tag == 2 && col instanceof long[] a) bb.asLongBuffer().put(a, start, n);
+                else if (tag == 3 && col instanceof double[] a) bb.asDoubleBuffer().put(a, start, n);
+                else if (tag == 14 && col instanceof float[] a) bb.asFloatBuffer().put(a, start, n);
+                else if (tag == 12 && col instanceof short[] a) bb.asShortBuffer().put(a, start, n);
+                else {
+                    for (int i = 0; i < n; i++) {
+                        Object v = at(col, start + i);
+                        if (v == null) continue;
+                        byte[] tagged = new Writer().value(fit(c, v)).bytes();
+                        ByteBuffer at = bb.duplicate();
+                        at.position(i * w);
+                        at.put(tagged, tagged.length - w, w);
+                    }
+                }
+                putAll(out, bb.array());
+            } else {
+                ByteBuffer offs = ByteBuffer.allocate((n + 1) * 4).order(ByteOrder.LITTLE_ENDIAN);
+                ByteArrayOutputStream data = new ByteArrayOutputStream();
+                offs.putInt(0);
+                for (int i = 0; i < n; i++) {
+                    Object v = at(col, start + i);
+                    if (v != null) putAll(data, varSlot(c, v));
+                    offs.putInt(data.size());
+                }
+                putAll(out, offs.array());
+                pad.run();
+                putAll(out, data.toByteArray());
+            }
+            pad.run();
+        }
+        return out.toByteArray();
+    }
+
+    /** A vector's binary form: its components as little-endian floats. */
+    private static byte[] vectorBytes(float[] v) {
+        ByteBuffer bb = ByteBuffer.allocate(4 * v.length).order(ByteOrder.LITTLE_ENDIAN);
+        bb.asFloatBuffer().put(v);
+        return bb.array();
+    }
+
+    /** One value's bytes in a variable-width column. */
+    private static byte[] varSlot(Column c, Object v) {
+        int tag = c.tag();
+        if (tag == 15 || tag == EXT) {
+            if (v instanceof byte[] b) return b;
+            if (v instanceof Ext e) return e.data();
+            if (v instanceof float[] f) return vectorBytes(f);
+            if (v instanceof SparseVector s) return s.bytes();
+            throw cannotSend(c, v);
+        }
+        if (tag == 18 || tag == 19) {
+            byte[] tagged = new Writer().value(v).bytes();
+            return Arrays.copyOfRange(tagged, 1, tagged.length);
+        }
+        if (tag == 10) return new Writer().value(v).bytes();
+        return String.valueOf(v).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Runs one statement (or several: the last one's result). */
+    public Result query(String sql, Object... params) {
+        List<Result> all = queryAll(sql, params);
+        return all.isEmpty() ? new Result(List.of(), List.of(), "", 0) : all.get(all.size() - 1);
+    }
+
+    /** BEGIN, {@code body}, then COMMIT — or ROLLBACK if it throws. */
+    public <T> T transaction(Function<NucleusClient, T> body) {
+        query("BEGIN");
+        try {
+            T v = body.apply(this);
+            query(status == Status.FAILED ? "ROLLBACK" : "COMMIT");
+            return v;
+        } catch (RuntimeException e) {
+            query("ROLLBACK");
+            throw e;
+        }
+    }
+
+    public Status status() { return status; }
+    public String serverVersion() { return serverVersion; }
+    public long sessionId() { return sessionId; }
+
+    /** Says Bye and closes. */
+    @Override
+    public void close() {
+        try {
+            send('X', new byte[0]);
+        } catch (IOException ignored) {
+            // closing anyway
+        }
+        closeTransport();
+    }
+
+    // ------------------------------------------------------------ framing
+
+    private record Message(char kind, byte[] body) {}
+
+    private void send(char kind, byte[] body) throws IOException {
+        write(kind, body);
+        out.flush();
+    }
+
+    /** A frame into the output buffer, not yet flushed. */
+    private void write(char kind, byte[] body) throws IOException {
+        ByteBuffer h = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN);
+        h.put((byte) kind).putInt(body.length);
+        out.write(h.array());
+        out.write(body);
+    }
+
+    private Message read() throws IOException {
+        byte[] h = new byte[5];
+        in.readFully(h);
+        int n = ByteBuffer.wrap(h, 1, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        if (n < 0 || n > (1 << 30)) throw new IOException("message too large");
+        byte[] body = new byte[n];
+        in.readFully(body);
+        return new Message((char) h[0], body);
+    }
+
+    private void setStatus(byte[] body) {
+        status = body.length > 0 && body[0] == 1 ? Status.IN_TRANSACTION
+                : body.length > 0 && body[0] == 2 ? Status.FAILED : Status.IDLE;
+    }
+
+    private static String typeName(int tag) {
+        return tag >= 0 && tag < TYPE_NAMES.length ? TYPE_NAMES[tag] : "unknown";
+    }
+
+    // ------------------------------------------------------------- values
+
+    private static final class Writer {
+        private final ByteArrayOutputStream b = new ByteArrayOutputStream();
+
+        Writer u8(int v) { b.write(v); return this; }
+        Writer u16(int v) { return raw(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort((short) v)); }
+        Writer i32(int v) { return raw(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v)); }
+        Writer i64(long v) { return raw(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v)); }
+        Writer f64(double v) { return raw(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(v)); }
+
+        Writer raw(ByteBuffer bb) {
+            putAll(b, bb.array());
+            return this;
+        }
+
+        Writer str(String s) {
+            byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+            i32(bytes.length);
+            putAll(b, bytes);
+            return this;
+        }
+
+        byte[] bytes() { return b.toByteArray(); }
+
+        Writer net(int tag, InetAddress a, int bits) {
+            byte[] addr = a.getAddress();
+            u8(tag).u8(addr.length == 4 ? 4 : 6).u8(bits);
+            putAll(b, addr);
+            return this;
+        }
+
+        Writer ext(String name, byte[] data) {
+            u8(EXT).str(name).i32(data.length);
+            putAll(b, data);
+            return this;
+        }
+
+        Writer value(Object v) {
+            if (v == null) return u8(0);
+            if (v instanceof Boolean x) return u8(1).u8(x ? 1 : 0);
+            if (v instanceof Short x) return u8(12).raw(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(x));
+            if (v instanceof Integer x) return u8(13).i32(x);
+            if (v instanceof Long || v instanceof Byte) return u8(2).i64(((Number) v).longValue());
+            if (v instanceof BigInteger x) return value(new BigDecimal(x));
+            if (v instanceof Float x) return u8(14).i32(Float.floatToRawIntBits(x));
+            if (v instanceof Double x) return u8(3).f64(x);
+            if (v instanceof byte[] x) {
+                u8(15).i32(x.length);
+                putAll(b, x);
+                return this;
+            }
+            if (v instanceof LocalTime x) return u8(16).i64(x.toNanoOfDay() / 1000);
+            if (v instanceof Inet x) return net(18, x.address(), x.bits());
+            if (v instanceof Cidr x) return net(19, x.address(), x.bits());
+            if (v instanceof InetAddress x) return net(18, x, x.getAddress().length * 8);
+            if (v instanceof String x) return u8(4).str(x);
+            if (v instanceof BigDecimal x) {
+                BigDecimal d = x.scale() < 0 ? x.setScale(0) : x;
+                if (d.scale() > 38) throw new NucleusException("numeric scale above 38", "22003");
+                byte[] be = d.unscaledValue().toByteArray(); // big-endian two's complement
+                if (be.length > 16) throw new NucleusException("numeric out of range", "22003");
+                byte[] le = new byte[16];
+                byte fill = (byte) (be[0] < 0 ? 0xff : 0);
+                Arrays.fill(le, fill);
+                for (int i = 0; i < be.length; i++) le[i] = be[be.length - 1 - i];
+                u8(5);
+                putAll(b, le);
+                return u8(d.scale());
+            }
+            if (v instanceof LocalDate x) return u8(6).i32((int) ChronoUnit.DAYS.between(EPOCH_DATE, x));
+            if (v instanceof LocalDateTime x) return u8(7).i64(ChronoUnit.MICROS.between(EPOCH, x));
+            if (v instanceof OffsetDateTime x) {
+                return u8(8).i64(ChronoUnit.MICROS.between(EPOCH.atOffset(ZoneOffset.UTC), x));
+            }
+            if (v instanceof Instant x) return value(x.atOffset(ZoneOffset.UTC));
+            if (v instanceof Interval x) return u8(9).i32(x.months()).i32(x.days()).i64(x.micros());
+            if (v instanceof Duration x) {
+                long micros = x.toNanos() / 1000;
+                long days = micros / 86_400_000_000L;
+                return u8(9).i32(0).i32((int) days).i64(micros - days * 86_400_000_000L);
+            }
+            if (v instanceof UUID x) {
+                ByteBuffer bb = ByteBuffer.allocate(16).putLong(x.getMostSignificantBits()).putLong(x.getLeastSignificantBits());
+                return ext("uuid", bb.array());
+            }
+            if (v instanceof Ext x) return ext(x.typeName(), x.data());
+            if (v instanceof float[] x) return ext("vector", vectorBytes(x));
+            if (v instanceof SparseVector x) return ext("sparsevec", x.bytes());
+            if (v instanceof Collection<?> items) {
+                u8(10).i32(items.size());
+                for (Object item : items) value(item);
+                return this;
+            }
+            if (v instanceof Object[] items) return value(Arrays.asList(items));
+            throw new NucleusException("cannot send a " + v.getClass().getName() + " as a nucleus value", (String) null);
+        }
+    }
+
+    private static final class Reader {
+        private final ByteBuffer b;
+
+        Reader(byte[] body) {
+            b = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        int u8() { return b.get() & 0xff; }
+        int u16() { return b.getShort() & 0xffff; }
+        long u32() { return b.getInt() & 0xffffffffL; }
+        int i32() { return b.getInt(); }
+        long i64() { return b.getLong(); }
+
+        String str() {
+            byte[] s = new byte[(int) u32()];
+            b.get(s);
+            return new String(s, StandardCharsets.UTF_8);
+        }
+
+        /** An E message: SQLSTATE, message and (from version 5) the hint. */
+        List<Column> columns() {
+            int n = u16();
+            List<Column> columns = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                String name = str();
+                int tag = u8();
+                String type = tag == 10 ? typeName(u8()) + "[]"
+                        : tag == EXT || tag == ENUM ? str() : typeName(tag);
+                columns.add(new Column(name, type, tag));
+            }
+            return columns;
+        }
+
+        NucleusException serverError() {
+            String code = str();
+            String message = str();
+            String hint = b.hasRemaining() ? str() : "";
+            return new NucleusException(message, code, hint.isEmpty() ? null : hint);
+        }
+
+        Object value() {
+            int tag = u8();
+            return switch (tag) {
+                case 0 -> null;
+                case 1 -> u8() != 0;
+                case 2 -> i64();
+                case 3 -> b.getDouble();
+                case 4 -> str();
+                case 5 -> {
+                    byte[] le = new byte[16];
+                    b.get(le);
+                    byte[] be = new byte[16];
+                    for (int i = 0; i < 16; i++) be[i] = le[15 - i];
+                    yield new BigDecimal(new BigInteger(be), u8());
+                }
+                case 6 -> EPOCH_DATE.plusDays(i32());
+                case 7 -> EPOCH.plus(i64(), ChronoUnit.MICROS);
+                case 8 -> EPOCH.atOffset(ZoneOffset.UTC).plus(i64(), ChronoUnit.MICROS);
+                case 9 -> new Interval(i32(), i32(), i64());
+                case 12 -> b.getShort();
+                case 13 -> i32();
+                case 14 -> b.getFloat();
+                case 15 -> {
+                    byte[] data = new byte[(int) u32()];
+                    b.get(data);
+                    yield data;
+                }
+                case 16 -> {
+                    long us = i64();
+                    yield us >= 86_400_000_000L ? LocalTime.MAX : LocalTime.ofNanoOfDay(us * 1000);
+                }
+                case 18, 19 -> {
+                    int family = u8();
+                    int bits = u8();
+                    byte[] addr = new byte[family == 4 ? 4 : 16];
+                    b.get(addr);
+                    InetAddress a;
+                    try {
+                        a = InetAddress.getByAddress(addr);
+                    } catch (java.net.UnknownHostException e) {
+                        throw new NucleusException("malformed address", e);
+                    }
+                    // getByAddress gives an IPv4-mapped IPv6 address as IPv4: keep its 16 bytes.
+                    if (family == 6 && a.getAddress().length == 4) {
+                        try {
+                            a = java.net.Inet6Address.getByAddress(null, addr, -1);
+                        } catch (java.net.UnknownHostException e) {
+                            throw new NucleusException("malformed address", e);
+                        }
+                    }
+                    yield tag == 18 ? new Inet(a, bits) : new Cidr(a, bits);
+                }
+                case 10 -> {
+                    long n = u32();
+                    List<Object> items = new ArrayList<>();
+                    for (long i = 0; i < n; i++) items.add(value());
+                    yield items;
+                }
+                case EXT -> {
+                    String name = str();
+                    byte[] data = new byte[(int) u32()];
+                    b.get(data);
+                    if (name.equals("uuid") && data.length == 16) {
+                        ByteBuffer bb = ByteBuffer.wrap(data); // big-endian
+                        yield new UUID(bb.getLong(), bb.getLong());
+                    }
+                    if (name.equals("vector") && data.length % 4 == 0) {
+                        float[] f = new float[data.length / 4];
+                        ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(f);
+                        yield f;
+                    }
+                    if (name.equals("sparsevec")) {
+                        SparseVector sv = SparseVector.of(data);
+                        if (sv != null) yield sv;
+                    }
+                    yield new Ext(name, data);
+                }
+                default -> throw new NucleusException("unknown value tag " + tag, (String) null);
+            };
+        }
+    }
+}
