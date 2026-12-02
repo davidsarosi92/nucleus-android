@@ -27,6 +27,10 @@ database.close()
 Run it off the main thread, as any I/O.  `Database.engineVersion` is
 the engine's version.
 
+A session syncs with a server through the Java driver's `sync(server)`
+(nucleus DOCS.md §8.48): the database in the app holds the server's rows
+in shapes and writes them offline.
+
 ## Building
 
 ```sh
@@ -57,6 +61,6 @@ Notes example twice.
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's native libraries is the database,
-AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/6a402378457d0d776dce0817c5d6ff37cff3cd22/COPYRIGHT)): a program that
+AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/3b654833c34e33ccfb8741820e069d9e77677252/COPYRIGHT)): a program that
 opens a database in its own process with it is a work based on the
 database; one that only reaches a nucleus server is not.
