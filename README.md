@@ -31,6 +31,11 @@ A session syncs with a server through the Java driver's `sync(server)`
 (nucleus DOCS.md §8.48): the database in the app holds the server's rows
 in shapes and writes them offline.
 
+A server's cluster — a primary and its replicas — is reached the Java
+driver's way (`Config.hosts`, `target`; its README's "A cluster"): the
+primary found by the role each server says it has, and found again after
+a failover.
+
 ## Building
 
 ```sh
@@ -61,6 +66,6 @@ Notes example twice.
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's native libraries is the database,
-AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/9327e3e0ef17ad388f629b5f029b8e0babc88f69/COPYRIGHT)): a program that
+AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/7d433d7fded5bb5ef7ab7cd78b072667d5de5132/COPYRIGHT)): a program that
 opens a database in its own process with it is a work based on the
 database; one that only reaches a nucleus server is not.
