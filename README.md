@@ -13,7 +13,7 @@ A database inside the app (nucleus PLAN.md §M14.23): a Kotlin library
 Java driver's API — `NucleusClient` — over a session in the process.
 
 ```kotlin
-import io.github.davidsarosi92.nucleus.android.Database
+import org.nucleusdb.android.Database
 
 val database = Database.open(context, "notes")   // files/nucleus/notes; or Database.open(path), open(":memory:")
 database.connect().use { db ->                   // a NucleusClient (drivers/java)
@@ -66,6 +66,6 @@ Notes example twice.
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's native libraries is the database,
-AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/34a1c69a0bd67ea84c7f3ace1f1cdcbcfe33b674/COPYRIGHT)): a program that
+AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/6492609af2457f044d8ba042944243dc738eecde/COPYRIGHT)): a program that
 opens a database in its own process with it is a work based on the
 database; one that only reaches a nucleus server is not.
