@@ -66,6 +66,6 @@ Notes example twice.
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's native libraries is the database,
-AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/b201412fddb902cc4d8f52492b6de22056a1d4be/COPYRIGHT)): a program that
+AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/2a5e60ba113235be24896a9be6ca6a01870f294d/COPYRIGHT)): a program that
 opens a database in its own process with it is a work based on the
 database; one that only reaches a nucleus server is not.
