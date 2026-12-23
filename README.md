@@ -36,6 +36,19 @@ driver's way (`Config.hosts`, `target`; its README's "A cluster"): the
 primary found by the role each server says it has, and found again after
 a failover.
 
+## Cancelling a statement
+
+```kotlin
+val token = db.cancelToken()               // of the next statement
+timer.schedule(5_000) { token.cancel() }   // from another thread
+db.query("SELECT ...")                     // NucleusException, code 57014
+```
+
+On a database in the app and on a server alike; it names that statement
+alone, never the one after it, and the connection goes on.
+
+> **New in 0.4.8.** `cancelToken()`.
+
 ## Building
 
 ```sh
@@ -66,6 +79,6 @@ Notes example twice.
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's native libraries is the database,
-AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/2a5e60ba113235be24896a9be6ca6a01870f294d/COPYRIGHT)): a program that
+AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/9435ab58631852aeaad671258b63aa076598af42/COPYRIGHT)): a program that
 opens a database in its own process with it is a work based on the
 database; one that only reaches a nucleus server is not.
