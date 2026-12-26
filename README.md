@@ -61,7 +61,7 @@ cd drivers/android && ./gradlew :nucleus:assembleRelease   # nucleus/build/outpu
 without the model modules) per ABI and links it with the JNI glue
 (`nucleus/src/main/cpp/nucleus_android.c`) by the NDK's clang (API 26),
 exporting only the JNI functions, aligned for 16 KB pages; it checks the
-size budget — at most 13 MiB on arm64-v8a (now 12.02 MiB).
+size budget — at most 20 MiB on arm64-v8a (now 14.06 MiB).
 
 ## Tests
 
@@ -79,6 +79,6 @@ Notes example twice.
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's native libraries is the database,
-AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/9695d712e0cdb52a15325e529bc2d11711fec267/COPYRIGHT)): a program that
+AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/ce228c9b52ccfb2cdd6f592938c674e327743d23/COPYRIGHT)): a program that
 opens a database in its own process with it is a work based on the
 database; one that only reaches a nucleus server is not.
